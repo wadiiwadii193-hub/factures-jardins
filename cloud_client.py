@@ -17,7 +17,7 @@ from pathlib import Path
 import requests
 
 DERNIERE_VERSION_SCRIPT = None                      # numéro du script Google d'après sa dernière réponse (None : ancien script)
-CLIENT_VERSION = 5                                   # doit correspondre à l'attente de l'application
+CLIENT_VERSION = 6                                   # doit correspondre à l'attente de l'application
 TIMEOUT = 45
 CONFIG_FILE = "config_cloud.txt"
 APPLIED_FILE = "ids_appliques.txt"
@@ -118,7 +118,7 @@ def add_entry(url: str, token: str, *, auteur: str, date_facture: str, categorie
               montant: float, source: str = "", entry_id: str | None = None,
               photo: bytes | None = None, photo_type: str = "image/jpeg",
               deja_appliquee: bool = False, fournisseur: str = "", objet: str = "",
-              numero_facture: str = "", mode_paiement: str = "", type_saisie: str = "") -> dict:
+              numero_facture: str = "", mode_paiement: str = "", type_saisie: str = "", observation: str = "") -> dict:
     """Dépose une facture dans le Google Sheet (et sa photo dans le Drive si `photo` est fournie)."""
     payload = {"id": entry_id or uuid.uuid4().hex, "auteur": auteur, "date_facture": date_facture,
                "categorie": categorie, "montant": round(float(montant), 2), "source": source}
@@ -130,7 +130,9 @@ def add_entry(url: str, token: str, *, auteur: str, date_facture: str, categorie
     payload.update({"fournisseur": fournisseur, "objet": objet, "numero_facture": numero_facture,
                     "mode_paiement": mode_paiement})
     if type_saisie:
-        payload["type"] = type_saisie                # « versement » pour un versement d'espèces
+        payload["type"] = type_saisie                # « versement » (espèces) ou « paiement » (paiement / remboursement)
+    if observation and observation.strip():
+        payload["observation"] = observation.strip()   # note libre : jamais mélangée à la désignation
     return _call(url, token, "add", payload)
 
 

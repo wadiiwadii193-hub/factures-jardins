@@ -300,7 +300,8 @@ def _copy_row_style(ws, lay: Layout, src_row: int, dst_row: int):
 
 def record_amount(path, sheet: str, which: str, month: int, amount: float, *,
                   label: str | None = None, new_label: str | None = None,
-                  make_backup: bool = True, detail: dict | None = None, versement: dict | None = None) -> dict:
+                  make_backup: bool = True, detail: dict | None = None, versement: dict | None = None,
+                  paiement: dict | None = None) -> dict:
     """
     Ajoute `amount` dans (catégorie × mois) du bloc `which` ('sorties' ou 'entrees').
     `new_label` crée la catégorie dans la première ligne libre du bloc.
@@ -340,6 +341,13 @@ def record_amount(path, sheet: str, which: str, month: int, amount: float, *,
     old, new = add_amount(cell, amount)
     detail_res = ecrire_detail(ws, lay, detail) if detail else None
     versement_res = ecrire_versement(ws, lay, versement) if versement else None
+    paiement_res = ecrire_paiement(ws, lay, paiement) if paiement else None
+    if detail_res and not detail_res.get("plein"):   # tableaux triés par date (la plus ancienne en haut) à chaque nouvelle ligne
+        _suivre_ligne(detail_res, trier_tableau_detail(ws, lay))
+    if versement_res and not versement_res.get("plein"):
+        _suivre_ligne(versement_res, trier_tableau_versements(ws, lay))
+    if paiement_res and not paiement_res.get("plein"):
+        _suivre_ligne(paiement_res, trier_tableau_paiements(ws, lay))
     if make_backup:
         backup = save_with_backup(wb, path)
     else:                     # lot de plusieurs lignes : une seule sauvegarde pour tout le lot
@@ -353,7 +361,7 @@ def record_amount(path, sheet: str, which: str, month: int, amount: float, *,
         verifie = None
     return {"row": row, "col": col, "cell": cell.coordinate, "old": old, "new": new,
             "label": str(ws.cell(row, lay.label_col).value).strip(), "backup": backup, "detail": detail_res,
-            "versement": versement_res, "verifie": verifie}
+            "versement": versement_res, "paiement": paiement_res, "verifie": verifie}
 
 
 def log_operation(path, **fields):
@@ -1189,13 +1197,10 @@ def ecrire_detail(ws, lay: Layout, d: dict):
         return None
     entete, cols, alertes = trouve
     cles = [cols[k] for k in ("fournisseur", "objet", "facture", "date", "paiement", "montant")]
-    r = entete + 1
-    while r < entete + 800 and any(ws.cell(r, c).value not in (None, "") for c in cles):
-        r += 1
-    # au-delà des lignes déjà dessinées : on reprend la mise en forme de la ligne du dessus
-    if r > entete + 1 and ws.cell(r, min(cols.values())).border.left.style is None:
-        for c in cols.values():
-            ws.cell(r, c)._style = _copy(ws.cell(r - 1, c)._style)
+    fin = _borner(ws, entete + 1, FIN_ZONE_DETAIL, min(cols.values()), max(cols.values()))
+    r = _premiere_ligne_libre(ws, entete + 1, fin, cles)
+    if r is None:
+        return {"plein": True, "zone": f"lignes {entete + 1} à {fin}"}
 
     def poser(role, valeur, format_=None):
         if role not in cols or valeur in (None, ""):
@@ -1209,6 +1214,7 @@ def ecrire_detail(ws, lay: Layout, d: dict):
         except AttributeError:          # cellule fusionnée : on la laisse
             pass
 
+    _poser_remarque(ws, r, cols["objet"], d.get("observation"))
     poser("fournisseur", " ".join(str(d.get("fournisseur") or "").split()))     # espaces nettoyés : « Leroy  Merlin » = « Leroy Merlin »
     poser("objet", d.get("objet"))
     poser("facture", d.get("facture"))
@@ -1550,12 +1556,10 @@ def ecrire_versement(ws, lay: Layout, d: dict):
         return None
     entete, cols = trouve
     cles = [cols[k] for k in ("date", "designation", "montant") if k in cols]
-    r = entete + 1
-    while r < entete + 800 and any(ws.cell(r, c).value not in (None, "") for c in cles):
-        r += 1
-    if r > entete + 1 and ws.cell(r, min(cols.values())).border.left.style is None:
-        for c in cols.values():
-            ws.cell(r, c)._style = _copy(ws.cell(r - 1, c)._style)
+    fin = _borner(ws, entete + 1, FIN_ZONE_VERSEMENTS, min(cols.values()), max(cols.values()))
+    r = _premiere_ligne_libre(ws, entete + 1, fin, cles)
+    if r is None:
+        return {"plein": True, "zone": f"lignes {entete + 1} à {fin}"}
 
     def poser(role, valeur, format_=None):
         if role not in cols or valeur in (None, ""):
@@ -1572,6 +1576,8 @@ def ecrire_versement(ws, lay: Layout, d: dict):
     poser("date", d.get("date"), "DD/MM/YYYY")
     poser("designation", " ".join(str(d.get("designation") or "").split()))
     poser("montant", round(float(d["montant"]), 2) if d.get("montant") is not None else None, '#,##0.00 "€"')
+    if "designation" in cols:
+        _poser_remarque(ws, r, cols["designation"], d.get("observation"))
     cell_just = None
     if "justificatif" in cols and d.get("justificatif_lien"):
         cell = ws.cell(r, cols["justificatif"])
@@ -1583,6 +1589,433 @@ def ecrire_versement(ws, lay: Layout, d: dict):
         except AttributeError:
             pass
     return {"ligne": r, "cellule_justificatif": cell_just}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  TABLEAU « SUIVI DE PAIEMENT / REMBOURSEMENT PAR VIREMENT / ESPÈCES / CHÈQUE »
+#  Date · Montant · Mode/Paiement · Désignation · Nom · Justificatif   (en-têtes ligne 63, saisie lignes 64 à 71)
+# ════════════════════════════════════════════════════════════════════════════
+MODES_PAIEMENT = ["Virement", "Espèces", "Chèque"]
+SANS_IMPUTATION = "(sans imputation)"             # catégorie envoyée par le téléphone quand le paiement n'est pas imputé aux dépenses
+
+
+def trouver_tableau_paiements(ws, lay: Layout):
+    """
+    (ligne d'en-tête, {rôle: colonne}) du tableau des paiements / remboursements, repéré par son titre. Il est cherché
+    SOUS la zone des versements : un titre ou des en-têtes remontés par erreur dans l'autre tableau ne sont jamais pris.
+    """
+    debut = max(lay.sorties.total_row + 1, FIN_ZONE_VERSEMENTS + 1)
+    largeur = min(ws.max_column, 30)
+    for r in range(debut, min(ws.max_row, ENTETE_PAIEMENTS + 15) + 1):
+        for c in range(1, largeur + 1):
+            n = norm(ws.cell(r, c).value)
+            if "paiement" not in n or "remboursement" not in n:
+                continue
+            for rh in (r + 1, r + 2):
+                cols = {}
+                for cc in range(max(1, c - 1), min(largeur, c + 10) + 1):
+                    n2 = norm(ws.cell(rh, cc).value)
+                    if n2.startswith("date"):
+                        cols.setdefault("date", cc)
+                    elif n2.startswith("montant"):
+                        cols.setdefault("montant", cc)
+                    elif "mode" in n2 or "paiement" in n2:
+                        cols.setdefault("mode", cc)
+                    elif "designation" in n2 or "objet" in n2:
+                        cols.setdefault("designation", cc)
+                    elif n2 == "nom" or n2.startswith("nom "):
+                        cols.setdefault("nom", cc)
+                    elif "justificatif" in n2:
+                        cols.setdefault("justificatif", cc)
+                if {"date", "montant"} <= set(cols):
+                    return rh, cols
+    return None
+
+
+def ecrire_paiement(ws, lay: Layout, d: dict):
+    """
+    Une ligne complète dans la première ligne libre de la zone (lignes 64 à 71) : Date, Montant, Mode, Désignation, Nom,
+    Justificatif. d : date, montant, mode (Virement / Espèces / Chèque), designation, nom, justificatif_lien.
+    Retourne {"ligne": n, ...}, {"plein": True, ...} si la zone est pleine (rien n'est écrit), ou None si le tableau est introuvable.
+    """
+    from openpyxl.styles import Font
+
+    trouve = trouver_tableau_paiements(ws, lay)
+    if not trouve:
+        return None
+    entete, cols = trouve
+    cles = [cols[k] for k in ("date", "montant", "mode", "designation", "nom") if k in cols]
+    fin = _borner(ws, entete + 1, FIN_ZONE_PAIEMENTS, min(cols.values()), max(cols.values()))
+    r = _premiere_ligne_libre(ws, entete + 1, fin, cles)
+    if r is None:
+        return {"plein": True, "zone": f"lignes {entete + 1} à {fin}"}
+
+    def poser(role, valeur, format_=None):
+        if role not in cols or valeur in (None, ""):
+            return
+        cell = ws.cell(r, cols[role])
+        try:
+            avant = cell.number_format
+            cell.value = valeur
+            if format_ and avant == "General":
+                cell.number_format = format_
+        except AttributeError:
+            pass
+
+    mode = str(d.get("mode") or "Virement")
+    poser("date", d.get("date"), "DD/MM/YYYY")
+    poser("montant", round(float(d["montant"]), 2) if d.get("montant") is not None else None, '#,##0.00 "€"')
+    poser("mode", mode if mode in MODES_PAIEMENT else MODES_PAIEMENT[0])
+    poser("designation", " ".join(str(d.get("designation") or "").split()))
+    poser("nom", " ".join(str(d.get("nom") or "").split()))
+    if "designation" in cols:
+        _poser_remarque(ws, r, cols["designation"], d.get("observation"))
+    cell_just = None
+    if "justificatif" in cols and d.get("justificatif_lien"):
+        cell = ws.cell(r, cols["justificatif"])
+        try:
+            cell.value = "📄 PDF"
+            cell.hyperlink = d["justificatif_lien"]
+            cell.font = Font(color="0563C1", underline="single")
+            cell_just = cell.coordinate
+        except AttributeError:
+            pass
+    return {"ligne": r, "cellule_justificatif": cell_just}
+
+
+def enregistrer_paiement(path, sheet: str, paiement: dict, make_backup: bool = True) -> dict:
+    """Ajoute une ligne au tableau des paiements / remboursements seul (sans toucher aux dépenses du grand tableau)."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path)
+    ws = wb[sheet]
+    lay = detect_layout(ws)
+    res = ecrire_paiement(ws, lay, paiement)
+    if res is None or res.get("plein"):
+        return {"paiement": res, "backup": None}
+    _suivre_ligne(res, trier_tableau_paiements(ws, lay))
+    backup = save_with_backup(wb, path) if make_backup else (wb.save(path) or None)
+    return {"paiement": res, "backup": backup}
+
+
+def lire_paiements(ws, lay: Layout, debut: dt.date, fin: dt.date) -> list:
+    """Lignes du tableau des paiements / remboursements dont la date est dans la période (pour le rapport)."""
+    trouve = trouver_tableau_paiements(ws, lay)
+    if not trouve:
+        return []
+    entete, cols = trouve
+    sortie = []
+    for r in range(entete + 1, _borner(ws, entete + 1, FIN_ZONE_PAIEMENTS, min(cols.values()), max(cols.values())) + 1):
+        v = {k: ws.cell(r, c).value for k, c in cols.items()}
+        if all(v.get(k) in (None, "") for k in ("date", "montant", "designation", "nom")):
+            continue
+        d = _date_cellule(v.get("date"))
+        if d is None or not (debut <= d <= fin):
+            continue
+        sortie.append({"date": d, "mode": str(v.get("mode") or "").strip(), "nom": " ".join(str(v.get("nom") or "").split()),
+                       "designation": " ".join(str(v.get("designation") or "").split()), "montant": round(num(v.get("montant")), 2)})
+    return sorted(sortie, key=lambda x: x["date"])
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  TRI CHRONOLOGIQUE (du plus ancien au plus récent) DES DEUX TABLEAUX DU BAS
+# ════════════════════════════════════════════════════════════════════════════
+FIN_ZONE_DETAIL = 100            # zone des factures : de la ligne sous l'en-tête jusqu'à la ligne 100 (jamais au-delà)
+FIN_ZONE_VERSEMENTS = 60         # zone des versements : jusqu'à la ligne 60 (jamais au-delà)
+FIN_ZONE_PAIEMENTS = 71          # zone des paiements / remboursements : lignes 64 à 71 (jamais au-delà)
+ENTETE_PAIEMENTS = 63            # en-têtes du tableau des paiements / remboursements (son titre est sur la ligne 62)
+
+
+def _poser_remarque(ws, ligne: int, colonne: int, texte) -> None:
+    """Observation / Remarque : note Excel sur la cellule « Désignation » de la ligne (elle suit la ligne lors des tris)."""
+    if not texte or not str(texte).strip():
+        return
+    from openpyxl.comments import Comment
+
+    cell = ws.cell(ligne, colonne)
+    if type(cell).__name__ == "MergedCell":
+        return
+    cell.comment = Comment(str(texte).strip(), "Trésorerie", width=280, height=110)
+
+
+def _borner(ws, debut: int, fin_zone: int, c_min: int, c_max: int) -> int:
+    """
+    Dernière ligne de données utilisable : la zone s'arrête au plus tard à fin_zone, et AVANT toute ligne de titre ou
+    d'en-tête d'un autre tableau (« Tableau de suivi… », ou une ligne qui contient « Date » et « Montant »).
+    """
+    for r in range(debut, fin_zone + 1):
+        textes = [norm(ws.cell(r, c).value) for c in range(c_min, c_max + 1)]
+        if any("tableau de suivi" in x for x in textes) or ("date" in textes and any(x.startswith("montant") for x in textes)):
+            return r - 1
+    return fin_zone
+
+
+def _premiere_ligne_libre(ws, debut: int, fin: int, cles: list):
+    """Première ligne vide de la zone (colonnes clés), ou None si la zone est pleine. Aucune ligne n'est jamais insérée."""
+    for r in range(debut, fin + 1):
+        if all(ws.cell(r, c).value in (None, "") for c in cles):
+            return r
+    return None
+
+
+def _suivre_ligne(resultat: dict, correspondance: dict) -> None:
+    """Après un tri, met à jour le numéro de la ligne qu'on vient d'écrire (elle a pu changer de place)."""
+    if not correspondance:
+        return
+    ancienne = resultat["ligne"]
+    nouvelle = correspondance.get(ancienne, ancienne)
+    resultat["ligne"] = nouvelle
+    if resultat.get("cellule_justificatif"):
+        resultat["cellule_justificatif"] = re.sub(r"\d+$", str(nouvelle), resultat["cellule_justificatif"])
+
+
+def _trier_zone(ws, entete: int, cols: dict, roles_remplis: list, col_date: int, fin_zone: int) -> dict:
+    """
+    Trie les lignes REMPLIES de la zone (de entete + 1 à fin_zone) par date croissante ; les lignes vides restent en bas.
+    Chaque ligne voyage en entier : valeurs, formules (adaptées à leur nouvelle ligne), lien PDF, police, remplissage,
+    format des nombres, alignement. Les bordures et les cellules fusionnées restent à leur place (le tableau garde son cadre).
+    Retourne {ancienne ligne: nouvelle ligne} pour les lignes déplacées.
+    """
+    from copy import copy as _copy
+    from openpyxl.formula.translate import Translator
+    from openpyxl.utils import get_column_letter as lettre
+
+    debut = entete + 1
+    c_min, c_max = min(cols.values()), max(cols.values())
+    cles = [cols[k] for k in roles_remplis if k in cols]
+    rempli = lambda r: any(ws.cell(r, c).value not in (None, "") for c in cles)
+    fin = _borner(ws, debut, fin_zone, c_min, c_max)         # jamais plus loin : titres et en-têtes des autres tableaux exclus
+    if fin < debut or not any(rempli(r) for r in range(debut, fin + 1)):
+        return {}
+
+    def photo(r):                                    # tout ce qui doit suivre la ligne
+        cases = {}
+        for c in range(c_min, c_max + 1):
+            cell = ws.cell(r, c)
+            if type(cell).__name__ == "MergedCell":
+                continue
+            lien = cell.hyperlink
+            cases[c] = {"v": cell.value, "lien": (lien.target or lien.location) if lien else None, "tip": lien.tooltip if lien else None,
+                        "font": _copy(cell.font), "fill": _copy(cell.fill), "fmt": cell.number_format,
+                        "align": _copy(cell.alignment), "prot": _copy(cell.protection),
+                        "comment": _copy(cell.comment) if cell.comment else None}
+        return cases
+
+    lignes = [(r, rempli(r), photo(r)) for r in range(debut, fin + 1)]
+    remplies = [x for x in lignes if x[1]]
+    vides = [x for x in lignes if not x[1]]
+
+    def cle(x):
+        d = _date_cellule(ws.cell(x[0], col_date).value)
+        return (d is None, d or dt.date.max)         # sans date valide : après les lignes datées ; à date égale, ordre d'origine conservé
+    ordre = sorted(remplies, key=cle) + vides
+    if [x[0] for x in ordre] == [x[0] for x in lignes]:
+        return {}                                    # déjà dans le bon ordre : on ne touche à rien
+    for i, (r_old, _, cases) in enumerate(ordre):
+        r_new = debut + i
+        for c, s in cases.items():
+            cell = ws.cell(r_new, c)
+            if type(cell).__name__ == "MergedCell":
+                continue
+            v = s["v"]
+            if isinstance(v, str) and v.startswith("="):
+                try:
+                    v = Translator(v, origin=f"{lettre(c)}{r_old}").translate_formula(f"{lettre(c)}{r_new}")
+                except Exception:  # noqa: BLE001
+                    pass
+            cell.hyperlink = None
+            cell.comment = None
+            cell.value = v
+            cell.font, cell.fill, cell.number_format = s["font"], s["fill"], s["fmt"]
+            cell.alignment, cell.protection = s["align"], s["prot"]
+            if s["lien"]:
+                cell.hyperlink = s["lien"]
+                if s["tip"]:
+                    cell.hyperlink.tooltip = s["tip"]
+            if s["comment"]:
+                cell.comment = s["comment"]
+    return {r_old: debut + i for i, (r_old, _, _) in enumerate(ordre) if r_old != debut + i}
+
+
+def trier_tableau_detail(ws, lay: Layout) -> dict:
+    """Tableau des factures trié par date (colonne Date), zone jusqu'à la ligne FIN_ZONE_DETAIL."""
+    trouve = trouver_tableau_detail(ws, lay)
+    if not trouve:
+        return {}
+    entete, cols, _ = trouve
+    return _trier_zone(ws, entete, cols, ["fournisseur", "objet", "facture", "date", "paiement", "montant"], cols["date"], FIN_ZONE_DETAIL)
+
+
+def trier_tableau_versements(ws, lay: Layout) -> dict:
+    """Tableau des versements d'espèces trié par date, zone jusqu'à la ligne FIN_ZONE_VERSEMENTS."""
+    trouve = trouver_tableau_versements(ws, lay)
+    if not trouve:
+        return {}
+    entete, cols = trouve
+    return _trier_zone(ws, entete, cols, ["date", "designation", "montant"], cols["date"], FIN_ZONE_VERSEMENTS)
+
+
+TABLEAUX_BAS = {"factures": "Dépenses et factures", "versements": "Versements d'espèces",
+                "paiements": "Paiements / remboursements"}
+
+
+def _definition_tableau(ws, lay: Layout, cle: str):
+    """(en-tête, colonnes, fin de zone, colonne « Désignation », colonnes clés) du tableau demandé, ou None s'il est introuvable."""
+    if cle == "factures":
+        trouve = trouver_tableau_detail(ws, lay)
+        if not trouve:
+            return None
+        entete, cols, _ = trouve
+        return entete, cols, FIN_ZONE_DETAIL, cols.get("objet"), ("fournisseur", "objet", "facture", "date", "paiement", "montant")
+    if cle == "versements":
+        trouve = trouver_tableau_versements(ws, lay)
+        if not trouve:
+            return None
+        return trouve[0], trouve[1], FIN_ZONE_VERSEMENTS, trouve[1].get("designation"), ("date", "designation", "montant")
+    if cle == "paiements":
+        trouve = trouver_tableau_paiements(ws, lay)
+        if not trouve:
+            return None
+        return trouve[0], trouve[1], FIN_ZONE_PAIEMENTS, trouve[1].get("designation"), ("date", "montant", "mode", "designation", "nom")
+    return None
+
+
+def lire_lignes_tableaux(path, sheet: str) -> dict:
+    """
+    Lignes remplies des trois tableaux du bas (chacune dans sa zone), avec leur observation (note Excel de la cellule
+    « Désignation »). Retourne {clé: liste de lignes, ou None si le tableau est introuvable}.
+    """
+    import openpyxl
+
+    ws = openpyxl.load_workbook(path)[sheet]
+    lay = detect_layout(ws)
+    sortie = {}
+    for cle in TABLEAUX_BAS:
+        d = _definition_tableau(ws, lay, cle)
+        if not d or d[3] is None:
+            sortie[cle] = None
+            continue
+        entete, cols, fin_const, col_des, roles = d
+        fin = _borner(ws, entete + 1, fin_const, min(cols.values()), max(cols.values()))
+        lignes = []
+        for r in range(entete + 1, fin + 1):
+            if all(ws.cell(r, cols[k]).value in (None, "") for k in roles if k in cols):
+                continue
+            cell = ws.cell(r, col_des)
+            qui = ws.cell(r, cols["fournisseur"]).value if cle == "factures" else (ws.cell(r, cols["nom"]).value if cle == "paiements" and "nom" in cols else "")
+            lignes.append({"ligne": r, "date": _date_cellule(ws.cell(r, cols["date"]).value),
+                           "designation": " ".join(str(cell.value or "").split()), "qui": " ".join(str(qui or "").split()),
+                           "montant": round(num(ws.cell(r, cols["montant"]).value), 2),
+                           "remarque": (cell.comment.text.strip() if cell.comment and cell.comment.text else "")})
+        sortie[cle] = lignes
+    return sortie
+
+
+def ecrire_remarque(path, sheet: str, cle: str, ligne: int, texte: str, designation_attendue: str | None = None,
+                    make_backup: bool = True) -> dict:
+    """
+    Enregistre (ou efface, si le texte est vide) l'observation d'une ligne : note Excel sur la cellule « Désignation ».
+    La ligne doit être dans la zone du tableau ; si la désignation attendue ne correspond plus (fichier modifié entre-temps),
+    rien n'est écrit.
+    """
+    import openpyxl
+    from openpyxl.comments import Comment
+
+    wb = openpyxl.load_workbook(path)
+    ws = wb[sheet]
+    lay = detect_layout(ws)
+    d = _definition_tableau(ws, lay, cle)
+    if not d or d[3] is None:
+        raise ValueError("Tableau introuvable dans cette feuille.")
+    entete, cols, fin_const, col_des, roles_cles = d
+    fin = _borner(ws, entete + 1, fin_const, min(cols.values()), max(cols.values()))
+    if not (entete + 1 <= ligne <= fin):
+        raise ValueError(f"La ligne {ligne} est en dehors de la zone du tableau (lignes {entete + 1} à {fin}).")
+    cell = ws.cell(ligne, col_des)
+    if type(cell).__name__ == "MergedCell":
+        raise ValueError("Cette cellule est fusionnée : impossible d'y poser une note.")
+    if all(ws.cell(ligne, cols[k]).value in (None, "") for k in roles_cles if k in cols):
+        raise ValueError("Cette ligne est vide : il n'y a rien à annoter.")
+    if designation_attendue is not None and " ".join(str(cell.value or "").split()) != " ".join(designation_attendue.split()):
+        raise ValueError("La ligne a changé depuis l'affichage : rechargez la liste, puis recommencez.")
+    texte = (texte or "").strip()
+    cell.comment = Comment(texte, "Trésorerie", width=280, height=110) if texte else None
+    backup = save_with_backup(wb, path) if make_backup else (wb.save(path) or None)
+    return {"ok": True, "cellule": cell.coordinate, "backup": backup}
+
+
+def trier_tableau_paiements(ws, lay: Layout) -> dict:
+    """Tableau des paiements / remboursements trié par date, zone lignes 64 à 71 seulement."""
+    trouve = trouver_tableau_paiements(ws, lay)
+    if not trouve:
+        return {}
+    entete, cols = trouve
+    return _trier_zone(ws, entete, cols, ["date", "montant", "mode", "designation", "nom"], cols["date"], FIN_ZONE_PAIEMENTS)
+
+
+def trier_tableaux(path, sheet: str) -> dict:
+    """Trie par date les trois tableaux du bas, chacun dans sa propre zone (copie de sécurité avant écriture)."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(path)
+    ws = wb[sheet]
+    lay = detect_layout(ws)
+    detail = trier_tableau_detail(ws, lay)
+    versements = trier_tableau_versements(ws, lay)
+    paiements = trier_tableau_paiements(ws, lay)
+    if detail or versements or paiements:
+        save_with_backup(wb, path)
+    return {"detail_deplacees": len(detail), "versements_deplacees": len(versements), "paiements_deplacees": len(paiements),
+            "detail_trouve": trouver_tableau_detail(ws, lay) is not None, "versements_trouve": trouver_tableau_versements(ws, lay) is not None,
+            "paiements_trouve": trouver_tableau_paiements(ws, lay) is not None}
+
+
+def reparer_tableaux(path, sheet: str) -> dict:
+    """
+    Répare le défaut de l'ancien tri : le titre « Tableau de suivi de Paiement / Remboursement… » et ses en-têtes étaient
+    remontés dans la zone des versements. Ils sont remis à leur place (titre ligne 62, en-têtes ligne 63) avec leur mise
+    en forme. Rien n'est touché si ce défaut n'est pas présent.
+    """
+    import openpyxl
+    from copy import copy as _copy
+
+    wb = openpyxl.load_workbook(path)
+    ws = wb[sheet]
+    lay = detect_layout(ws)
+    tv = trouver_tableau_versements(ws, lay)
+    if not tv:
+        return {"ok": False, "repare": False, "message": "Le tableau des versements d'espèces est introuvable."}
+    entete_v, cols_v = tv
+    c_min, c_max = min(cols_v.values()), max(cols_v.values())
+    titre = next((r for r in range(entete_v + 1, FIN_ZONE_VERSEMENTS + 1) for c in range(c_min, c_max + 1)
+                  if "paiement" in norm(ws.cell(r, c).value) and "remboursement" in norm(ws.cell(r, c).value)), None)
+    if titre is None:
+        return {"ok": True, "repare": False, "message": "Rien à réparer : aucun titre remonté dans le tableau des versements."}
+    entete = titre + 1
+    cible_t, cible_h = ENTETE_PAIEMENTS - 1, ENTETE_PAIEMENTS
+    colonnes = range(c_min, c_max + 1)
+    for r in (cible_t, cible_h):
+        if any(ws.cell(r, c).value not in (None, "") for c in colonnes if type(ws.cell(r, c)).__name__ != "MergedCell"):
+            return {"ok": False, "repare": False,
+                    "message": f"La ligne {r} n'est pas vide : réparation impossible sans risque. Restaurez la sauvegarde du dossier « sauvegardes »."}
+    modele = {c: ws.cell(FIN_ZONE_VERSEMENTS, c) for c in colonnes if type(ws.cell(FIN_ZONE_VERSEMENTS, c)).__name__ != "MergedCell"}
+
+    def deplacer(r_src, r_dst):
+        for c in colonnes:
+            src, dst = ws.cell(r_src, c), ws.cell(r_dst, c)
+            if type(src).__name__ == "MergedCell" or type(dst).__name__ == "MergedCell":
+                continue
+            dst.value, dst.font, dst.fill = src.value, _copy(src.font), _copy(src.fill)
+            dst.number_format, dst.alignment = src.number_format, _copy(src.alignment)
+            src.value = None                                          # case d'origine : redevient une case vide du tableau des versements
+            if c in modele:
+                src.font, src.fill = _copy(modele[c].font), _copy(modele[c].fill)
+                src.number_format, src.alignment = modele[c].number_format, _copy(modele[c].alignment)
+    deplacer(entete, cible_h)
+    deplacer(titre, cible_t)
+    save_with_backup(wb, path)
+    return {"ok": True, "repare": True,
+            "message": f"Titre et en-têtes remis aux lignes {cible_t} et {cible_h} (ils étaient aux lignes {titre} et {entete})."}
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1633,7 +2066,7 @@ def appliquer_regle_fournisseurs(path, sheet: str) -> dict:
 # ════════════════════════════════════════════════════════════════════════════
 #  RAPPORT DE SYNTHÈSE (réunions de l'association)
 # ════════════════════════════════════════════════════════════════════════════
-CORE_VERSION = 30                                  # doit correspondre à VERSION_PC de app.py
+CORE_VERSION = 34                                  # doit correspondre à VERSION_PC de app.py
 NB = "\u00a0"                                    # espace insécable
 LARGEUR_RAPPORT = 76                              # largeur des lignes du rapport (retour à la ligne maîtrisé)
 
@@ -1684,15 +2117,11 @@ def lire_versements(ws, lay, debut: dt.date, fin: dt.date) -> list:
     if not trouve:
         return []
     entete, cols = trouve
-    sortie, vides = [], 0
-    for r in range(entete + 1, entete + 801):
+    sortie = []
+    for r in range(entete + 1, _borner(ws, entete + 1, FIN_ZONE_VERSEMENTS, min(cols.values()), max(cols.values())) + 1):
         v = {k: ws.cell(r, c).value for k, c in cols.items()}
         if all(v.get(k) in (None, "") for k in ("date", "designation", "montant")):
-            vides += 1
-            if vides >= 3:
-                break
             continue
-        vides = 0
         d = _date_cellule(v.get("date"))
         if d is None or not (debut <= d <= fin):
             continue
@@ -1737,18 +2166,14 @@ def construire_rapport(model, debut: dt.date, fin: dt.date, annee: int) -> dict:
     total_s = round(sum(p["total"] for p in sorties), 2)
     depart = round(treso_avant + reporte, 2)
 
-    factures, vides = [], 0
+    factures = []
     trouve = trouver_tableau_detail(model.ws, lay)
     if trouve:
         entete, cols, _ = trouve
-        for r in range(entete + 1, entete + 801):
+        for r in range(entete + 1, _borner(model.ws, entete + 1, FIN_ZONE_DETAIL, min(cols.values()), max(cols.values())) + 1):
             v = {k: model.ws.cell(r, c).value for k, c in cols.items()}
             if all(v.get(k) in (None, "") for k in ("fournisseur", "objet", "facture", "date", "paiement", "montant")):
-                vides += 1
-                if vides >= 3:
-                    break
                 continue
-            vides = 0
             d = _date_cellule(v.get("date"))
             if d is None or not (debut <= d <= fin):
                 continue
@@ -1771,7 +2196,8 @@ def construire_rapport(model, debut: dt.date, fin: dt.date, annee: int) -> dict:
             "solde": round(depart + total_e - total_s, 2), "factures": factures,
             "recurrents": sorted((c for c in par_fournisseur.values() if c["n"] >= 2), key=lambda c: -c["total"]),
             "par_paiement": par_paiement, "detail_trouve": bool(trouve),
-            "versements": lire_versements(model.ws, lay, debut, fin)}
+            "versements": lire_versements(model.ws, lay, debut, fin),
+            "paiements": lire_paiements(model.ws, lay, debut, fin)}
 
 
 POSTES_MENSUALITES = ("tenue de compte",)       # une seule ligne globale, avec ses mensualités (« février à décembre : … par mois »)
@@ -1858,6 +2284,13 @@ def texte_rapport(r: dict, titre: str = "Jardins familiaux", maintenant: dt.date
         for v in r["versements"]:
             L += _replier(f"• {v['date']:%d/%m/%Y} · {v['designation']} : {_eur(v['montant'])}", 4)
         L.append(f"TOTAL DES VERSEMENTS : {_eur(sum(v['montant'] for v in r['versements']))}  ({len(r['versements'])} versement(s))")
+    if r.get("paiements"):                          # paiements et remboursements (virement, espèces, chèque)
+        L += ["", "Paiements et remboursements (tableau de suivi) :"]
+        for p in r["paiements"]:
+            morceaux = [f"{p['date']:%d/%m/%Y}", p["mode"], p["nom"], p["designation"]]
+            L += _replier("• " + " · ".join(x for x in morceaux if x) + f" : {_eur(p['montant'])}", 4)
+        L.append(f"TOTAL DES PAIEMENTS ET REMBOURSEMENTS : {_eur(sum(p['montant'] for p in r['paiements']))}  "
+                 f"({len(r['paiements'])} ligne(s))")
     L.append("")
     if vue_sorties == "mois":
         L += ["3. SORTIES (DÉPENSES), MOIS PAR MOIS", "─" * 62]

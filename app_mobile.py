@@ -210,11 +210,11 @@ with st.spinner("Chargement…"):
         st.stop()
 
 
-if getattr(core, "CORE_VERSION", 0) < 28 or getattr(cloud, "CLIENT_VERSION", 0) < 5:
+if getattr(core, "CORE_VERSION", 0) < 28 or getattr(cloud, "CLIENT_VERSION", 0) < 6:
     st.error("⚠️ Les fichiers de l'application ne sont pas tous à jour sur GitHub. Déposez ENSEMBLE app_mobile.py, "
              "tresorerie_core.py, cloud_client.py et requirements.txt (« Commit changes »), puis attendez 3 minutes. "
              f"(module {getattr(core, 'CORE_VERSION', 'ancien')} · client {getattr(cloud, 'CLIENT_VERSION', 'ancien')})")
-    st.caption("Fichiers trouvés sur GitHub (il faut : tresorerie_core.py version 28 ou plus, cloud_client.py version 5 ou plus) :")
+    st.caption("Fichiers trouvés sur GitHub (il faut : tresorerie_core.py version 28 ou plus, cloud_client.py version 6 ou plus) :")
     st.code(_diagnostic(), language=None)
     st.stop()
 
@@ -222,6 +222,31 @@ if getattr(core, "CORE_VERSION", 0) < 28 or getattr(cloud, "CLIENT_VERSION", 0) 
 @st.cache_data(ttl=300, show_spinner=False)
 def categories(url: str, token: str) -> list[str]:
     return list(cloud.get_categories(url, token) or [])
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def version_script(url: str, token: str) -> int:
+    """Version du script Google : -1 si on n'a pas pu le joindre, 0 si c'est un ancien script (sans numéro)."""
+    try:
+        cloud.ping(url, token)
+    except cloud.CloudError:
+        return -1
+    return int(getattr(cloud, "DERNIERE_VERSION_SCRIPT", None) or 0)
+
+
+def script_ancien() -> bool:
+    """Vrai seulement si le script Google est joint ET trop ancien pour les paiements et les notes (version 6 requise)."""
+    v = version_script(SCRIPT_URL, TOKEN)
+    return 0 <= v < 6
+
+
+def champ_note(cle: str):
+    """Note / observation : enregistrée à part, jamais dans la désignation."""
+    note = st.text_area("📝 Note / Observation (facultatif)", key=cle, height=84,
+                        placeholder="Ex. : avance de frais, à rembourser à M. Petit…")
+    if note.strip() and script_ancien():
+        st.warning("⚠️ Cette note ne sera pas conservée tant que le trésorier n'a pas mis à jour le script Google (version 6).")
+    return note
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -479,7 +504,7 @@ def factures_recues():
     """Écran du trésorier : voir les factures reçues, les corriger, les valider ou les rejeter."""
     import pandas as pd
 
-    st.subheader("Factures et versements reçus")
+    st.subheader("Factures, versements et paiements reçus")
     try:
         cats = categories(SCRIPT_URL, TOKEN)
         recues = cloud.list_pending(SCRIPT_URL, TOKEN)
@@ -504,9 +529,9 @@ def factures_recues():
         cle = (r["date_facture"], r["auteur"].lower(), r["categorie"].lower(), round(float(r["montant"]), 2))
         doublon = cle in vues
         vues.add(cle)
-        lignes.append({"Valider": tout and not doublon, "Type": "💶 Versement" if r.get("type") == "versement" else "🧾 Facture",
+        lignes.append({"Valider": tout and not doublon, "Type": {"versement": "💶 Versement", "paiement": "💸 Paiement"}.get(r.get("type"), "🧾 Facture"),
                        "Date": dt.date.fromisoformat(r["date_facture"]),
-                       "Auteur": r["auteur"], "Fournisseur": r.get("fournisseur", ""), "Désignation": r.get("objet", ""),
+                       "Auteur": r["auteur"], "Fournisseur": r.get("fournisseur", ""), "Désignation": r.get("objet", ""), "Note": r.get("observation", ""),
                        "N° facture": r.get("numero_facture", ""), "Paiement": r.get("mode_paiement") or "Espèces",
                        "Catégorie": r["categorie"], "Montant (€)": float(r["montant"]),
                        "Photo": r.get("photo_url") or None,
@@ -518,18 +543,28 @@ def factures_recues():
         pd.DataFrame(lignes), hide_index=True, key=f"recues_{tout}", disabled=["Type", "Auteur", "Photo", "Remarque"],
         column_config={"id": None,
                        "Date": st.column_config.DateColumn("Date", format="DD/MM/YYYY", required=True),
+                       "Fournisseur": st.column_config.TextColumn("Fournisseur / Nom"),
+                       "Note": st.column_config.TextColumn("📝 Note"),
                        "Catégorie": st.column_config.SelectboxColumn("Catégorie", options=options, required=True),
                        "Paiement": st.column_config.SelectboxColumn("Paiement", options=["CB", "Chèque", "Espèces", "Virement"]),
                        "Montant (€)": st.column_config.NumberColumn(format="%.2f", min_value=0.01),
                        "Photo": st.column_config.LinkColumn("Photo", display_text="Ouvrir")})
     cochees = edite[edite["Valider"]]
     st.caption("Touchez une date, une catégorie ou un montant pour le corriger, cochez les lignes, puis validez.")
+    avec_note = [x for x in lignes if x["Note"]]
+    if avec_note:                                     # lecture seule : on lit la note sans toucher à la désignation
+        etiquettes_note = {f"{x['Date']:%d/%m/%Y} · {x['Auteur']} · {(x['Désignation'] or x['Catégorie'])[:34]} · {eur(x['Montant (€)'])}": x
+                           for x in avec_note}
+        choix_note = st.selectbox("📝 Lire la note d'une demande", list(etiquettes_note), index=None,
+                                  placeholder="Choisir une demande qui a une note…")
+        if choix_note:
+            st.info(etiquettes_note[choix_note]["Note"])
     gauche, droite = st.columns(2)
     if gauche.button("✅ Valider", type="primary", disabled=cochees.empty):
         items = [{"id": r["id"], "categorie": r["Catégorie"], "montant": float(r["Montant (€)"]),
                   "date_facture": pd.Timestamp(r["Date"]).date().isoformat(),
                   "fournisseur": r["Fournisseur"], "objet": r["Désignation"], "numero_facture": r["N° facture"],
-                  "mode_paiement": r["Paiement"]} for _, r in cochees.iterrows()]
+                  "mode_paiement": r["Paiement"], "observation": r["Note"]} for _, r in cochees.iterrows()]
         try:
             nb = cloud.validate(SCRIPT_URL, TOKEN, items)
         except cloud.CloudError as e:
@@ -598,6 +633,7 @@ def ecran_versement():
     montant = st.number_input("Montant déposé (€)", min_value=0.0, step=0.01, format="%.2f", key=f"{cle}_montant")
     mode = st.selectbox("Mode", ["Espèces", "CB", "Virement", "Chèque"], key=f"{cle}_mode")
     precision = st.text_input("Précision (facultatif, ex. nom de l'acheteur)", key=f"{cle}_prec")
+    note_v = champ_note(f"{cle}_note")
     if cat:
         st.info(f"➡️ **{cat}** · **{MOIS[date_in.month - 1]} {date_in.year}** · **{eur(montant)}**")
     ready = bool(auteur_v.strip()) and bool(cat) and montant > 0
@@ -609,7 +645,7 @@ def ecran_versement():
             res = cloud.add_entry(SCRIPT_URL, TOKEN, auteur=auteur_v.strip(), date_facture=date_in.isoformat(), categorie=cat,
                                   montant=montant, source="mobile:versement", entry_id=entry_id, photo=photo,
                                   photo_type=photo_type, fournisseur="", objet=precision.strip(), mode_paiement=mode,
-                                  type_saisie="versement")
+                                  type_saisie="versement", observation=note_v)
         except cloud.CloudError as e:
             st.error(f"Envoi impossible : {e}")
         except Exception as e:  # noqa: BLE001
@@ -634,21 +670,85 @@ def ecran_versement():
         st.rerun()
 
 
+def ecran_paiement():
+    """Paiement / remboursement (virement, chèque ou espèces) : saisie + justificatif facultatif. Le trésorier valide, puis le PC met Excel à jour."""
+    st.title("💸 Paiement / Remboursement")
+    st.caption("Pour rembourser un membre qui a avancé des frais (ex. location de salle) ou noter un paiement par virement, "
+               "chèque ou espèces. Le trésorier valide : la ligne est ajoutée au tableau de suivi.")
+    auteur_p = st.text_input("Votre prénom", key="auteur", placeholder="Ex. : Karim")
+    n = st.session_state.get("np", 0)
+    try:
+        cats_p = categories(SCRIPT_URL, TOKEN)
+    except cloud.CloudError as e:
+        st.error(str(e))
+        return
+    if script_ancien():
+        st.error("Le script Google n'est pas à jour : les paiements demandent la version 6. Le trésorier doit coller le nouveau "
+                 "code dans le script, puis Déployer › Gérer les déploiements › Nouvelle version.")
+        return
+    st.caption("Justificatif (facultatif) : facture, reçu ou ordre de virement. Touchez le bouton, puis photographiez ou choisissez le document.")
+    data, name = envoi_photo(f"p{n}", "📷 Photo du justificatif (facultatif)")
+    if data:
+        st.success(f"📎 Justificatif reçu ({libelle_document(data, name)}).")
+    cle = f"pa_{n}"
+    entry_id = st.session_state.setdefault(f"idp_{n}", uuid.uuid4().hex)
+    st.session_state.setdefault(f"{cle}_date", dt.date.today())
+    st.session_state.setdefault(f"{cle}_mode", "Virement")                 # Virement par défaut
+    date_in = st.date_input("Date du paiement", format="DD/MM/YYYY", key=f"{cle}_date")
+    mode_p = st.radio("Mode de règlement", ["Virement", "Chèque", "Espèces"], index=0, horizontal=True, key=f"{cle}_mode")
+    montant = st.number_input("Montant (€)", min_value=0.0, step=0.01, format="%.2f", key=f"{cle}_montant")
+    nom = st.text_input("Nom (membre remboursé ou bénéficiaire)", key=f"{cle}_nom", placeholder="Ex. : M. Durand")
+    designation = st.text_input("Désignation (objet / IBAN)", key=f"{cle}_des", placeholder="Ex. : location salle AG / FR76…")
+    imput = st.selectbox("Imputer aussi aux dépenses (facultatif)", cats_p, index=None,
+                         placeholder="Ne pas imputer", key=f"{cle}_cat")
+    note = champ_note(f"{cle}_note")
+    if imput:
+        st.info(f"➡️ Ajouté aussi à **{imput}** · **{MOIS[date_in.month - 1]} {date_in.year}** · **{eur(montant)}**")
+    ready = bool(auteur_p.strip()) and montant > 0 and bool(nom.strip() or designation.strip())
+    if not auteur_p.strip():
+        st.caption("Indiquez votre prénom pour pouvoir envoyer.")
+    elif montant > 0 and not (nom.strip() or designation.strip()):
+        st.caption("Indiquez le nom du bénéficiaire ou la désignation.")
+    if st.button("📤 Envoyer le paiement au trésorier", type="primary", disabled=not ready, key=f"{cle}_envoi"):
+        try:
+            photo, photo_type = photo_a_envoyer(data, name, None) if data else (None, "image/jpeg")
+            res = cloud.add_entry(SCRIPT_URL, TOKEN, auteur=auteur_p.strip(), date_facture=date_in.isoformat(),
+                                  categorie=imput or getattr(core, "SANS_IMPUTATION", "(sans imputation)"), montant=montant,
+                                  source="mobile:paiement", entry_id=entry_id, photo=photo, photo_type=photo_type,
+                                  fournisseur=nom.strip(), objet=designation.strip(), mode_paiement=mode_p,
+                                  type_saisie="paiement", observation=note)
+        except cloud.CloudError as e:
+            st.error(f"Envoi impossible : {e}")
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Envoi impossible ({type(e).__name__}) : {e}")
+        else:
+            envoye = core.maintenant_fr()
+            msg = f"✅ Paiement envoyé le {envoye:%d/%m/%Y} à {envoye:%H:%M:%S} : {mode_p} · {eur(montant)} · {nom.strip() or designation.strip()}. Merci !"
+            if res.get("photo_erreur"):
+                msg += " (Le paiement est bien enregistré, mais le justificatif n'a pas pu être conservé.)"
+            st.session_state["message"] = msg
+            st.session_state["np"] = n + 1
+            st.rerun()
+
+
 # ───────────────────────────── Page ─────────────────────────────
 est_tresorier = bool(st.session_state.get("tresorier"))
 _gauche, _droite = st.columns([3, 1])
-_gauche.caption(f"Version 22 · {pathlib.Path(core.__file__).name}" + (" · trésorier" if est_tresorier else ""))
+_gauche.caption(f"Version 23 · {pathlib.Path(core.__file__).name}" + (" · trésorier" if est_tresorier else ""))
 if _droite.button("🚪 Fermer", key="fermer"):
     fermer_session()
 if "message" in st.session_state:
     st.success(st.session_state.pop("message"))
-_choix_vue = ["🧾 Envoyer une facture", "💶 Envoyer un versement d'espèces"] + (["📥 Factures reçues"] if est_tresorier else [])
+_choix_vue = ["🧾 Envoyer une facture", "💶 Envoyer un versement d'espèces", "💸 Paiement / Remboursement"] + (["📥 Factures reçues"] if est_tresorier else [])
 vue = st.radio("Que voulez-vous faire ?", _choix_vue)
 if vue.startswith("📥"):
     factures_recues()
     st.stop()
 if vue.startswith("💶"):
     ecran_versement()
+    st.stop()
+if vue.startswith("💸"):
+    ecran_paiement()
     st.stop()
 
 st.title("🧾 Nouvelle facture")
@@ -748,6 +848,7 @@ fournisseur_in = st.text_input("Fournisseur (ex. Leroy Merlin)", key=f"four_{fh}
 objet_in = st.text_input("Désignation / Objet", key=f"objet_{fh}", placeholder="Ex. : arrosoir, gants")
 numero_in = st.text_input("N° de facture", key=f"num_{fh}")
 paiement_in = st.selectbox("Mode de paiement", ["CB", "Chèque", "Espèces"], key=f"pay_{fh}")
+note_in = champ_note(f"note_{fh}")
 
 if cat:
     st.info(f"➡️ **{cat}** · **{MOIS[date_in.month - 1]} {date_in.year}** · **{eur(amount_in)}**")
@@ -762,7 +863,8 @@ if st.button("📤 Envoyer au trésorier", type="primary", disabled=not ready):
         res = cloud.add_entry(SCRIPT_URL, TOKEN, auteur=auteur.strip(), date_facture=date_in.isoformat(),
                               categorie=cat, montant=amount_in, source=f"mobile:{name}", entry_id=entry_id,
                               photo=photo, photo_type=photo_type, fournisseur=fournisseur_in.strip(),
-                              objet=objet_in.strip(), numero_facture=numero_in.strip(), mode_paiement=paiement_in)
+                              objet=objet_in.strip(), numero_facture=numero_in.strip(), mode_paiement=paiement_in,
+                              observation=note_in)
     except cloud.CloudError as e:
         st.error(f"Envoi impossible : {e}")
     except Exception as e:  # noqa: BLE001
